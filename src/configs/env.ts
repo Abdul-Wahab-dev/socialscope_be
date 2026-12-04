@@ -68,6 +68,17 @@ const envSchema = z.object({
     .string()
     .regex(/^v\d+\.\d+$/)
     .default("v25.0"),
+
+  // Paddle
+  PADDLE_API_KEY: z.string().optional(),
+  PADDLE_WEBHOOK_SECRET: z.string().optional(),
+
+  PADDLE_ENVIRONMENT: z.enum(["sandbox", "production"]).default("sandbox"),
+
+  PADDLE_CREATOR_REGISTRATION_PRICE_ID: z.string().optional(),
+  PADDLE_SEARCH_STARTER_PRICE_ID: z.string().optional(),
+  PADDLE_SEARCH_GROWTH_PRICE_ID: z.string().optional(),
+  PADDLE_SEARCH_AGENCY_PRICE_ID: z.string().optional(),
 });
 
 const parsed = envSchema.safeParse(process.env);
@@ -84,4 +95,4 @@ if (!parsed.success) {
 export const env = parsed.data;
 export const isProd = env.NODE_ENV === "production";
 export const isTest = env.NODE_ENV === "test";
-export const paymentsMocked = !env.STRIPE_SECRET_KEY;
+export const paymentsMocked = !env.PADDLE_API_KEY;
