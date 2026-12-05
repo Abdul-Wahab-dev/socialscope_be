@@ -7,7 +7,8 @@ import morgan from "morgan";
 import { env, isProd, isTest } from "./configs/env";
 import "./models"; // register models + associations
 import routes from "./routes";
-import { stripeWebhook } from "./controllers/payment.controller";
+import { paddleWebhook } from "./controllers/payment.controller";
+// import { stripeWebhook } from "./controllers/payment.controller";
 import { errorHandler, notFoundHandler } from "./middleware/error.middleware";
 import { requestId } from "./middleware/request-id.middleware";
 import { apiLimiter } from "./middleware/rate-limit.middleware";
@@ -30,10 +31,17 @@ export function createApp() {
   if (!isTest) app.use(morgan(isProd ? "combined" : "dev"));
 
   // Stripe needs the raw body to verify signatures — mount before express.json()
+  // app.post(
+  //   `${env.API_PREFIX}/payments/webhook`,
+  //   express.raw({ type: "application/json", limit: "1mb" }),
+  //   stripeWebhook
+  // );
   app.post(
     `${env.API_PREFIX}/payments/webhook`,
-    express.raw({ type: "application/json", limit: "1mb" }),
-    stripeWebhook
+
+    express.raw({ type: "application/json" }),
+
+    paddleWebhook
   );
 
   app.use(express.json({ limit: "100kb" }));

@@ -1,12 +1,17 @@
-import type Stripe from "stripe";
+// import type Stripe from "stripe";
+import {
+  constructWebhookEvent,
+  createCheckoutSession,
+  type PaddleTransactionData,
+} from "../integrations/paddle.integration";
 import { appConfig } from "../configs/app.config";
 import { env, isProd, paymentsMocked } from "../configs/env";
 import { sequelize } from "../configs/database";
 import { CreatorProfile, Payment, SocialAccount, User } from "../models";
-import {
-  constructWebhookEvent,
-  createCheckoutSession,
-} from "../integrations/stripe.integration";
+// import {
+//   constructWebhookEvent,
+//   createCheckoutSession,
+// } from "../integrations/stripe.integration";
 import { logger } from "../libs/logger";
 import { ApiError } from "../utils/api-error";
 import type { AuthUser } from "../types";
@@ -75,36 +80,60 @@ export class PaymentService {
     return this.getMine(userId, id);
   }
 
-  async handleStripeWebhook(rawBody: Buffer, signature: string | undefined) {
-    const event = constructWebhookEvent(rawBody, signature);
-    switch (event.type) {
-      case "checkout.session.completed":
-      case "checkout.session.async_payment_succeeded": {
-        const session = event.data.object as Stripe.Checkout.Session;
-        if (session.payment_status === "paid" && session.metadata?.paymentId) {
-          const pi =
-            typeof session.payment_intent === "string"
-              ? session.payment_intent
-              : (session.payment_intent?.id ?? null);
-          await this.fulfill(session.metadata.paymentId, pi);
+  async handlePaddleWebhook(rawBody: Buffer, signature: string | undefined) {
+    const event = await constructWebhookEvent(rawBody, signature);
+
+    const data = event.data as unknown as PaddleTransactionData;
+
+    switch (event.eventType) {
+      case "transaction.completed": {
+        const payment = await this.validatePaddleTransaction(data);
+
+        await this.fulfill(payment.id, data.id);
+
+        break;
+      }
+
+      case "transaction.canceled": {
+        if (!data.customData?.paymentId) {
+          logger.warn("Paddle cancellation without paymentId");
+          break;
         }
+
+        await Payment.update(
+          { status: "cancelled" },
+          {
+            where: {
+              id: data.customData.paymentId,
+              provider: "paddle",
+              providerSessionId: data.id,
+              status: "pending",
+            },
+          }
+        );
+
         break;
       }
-      case "checkout.session.expired":
-      case "checkout.session.async_payment_failed": {
-        const session = event.data.object as Stripe.Checkout.Session;
-        const status =
-          event.type === "checkout.session.expired" ? "cancelled" : "failed";
-        if (session.metadata?.paymentId)
-          await Payment.update(
-            { status },
-            { where: { id: session.metadata.paymentId, status: "pending" } }
-          );
+
+      case "transaction.payment_failed": {
+        // A failed payment attempt is not necessarily a
+        // permanently failed transaction.
+        logger.warn(`Paddle payment attempt failed for transaction ${data.id}`);
+
         break;
       }
-      default:
-        logger.debug(`Unhandled Stripe event ${event.type}`);
+
+      case "transaction.past_due": {
+        logger.warn(`Paddle transaction is past due: ${data.id}`);
+
+        break;
+      }
+
+      default: {
+        logger.debug(`Unhandled Paddle event ${event.eventType}`);
+      }
     }
+
     return { received: true };
   }
 
@@ -216,9 +245,12 @@ export class PaymentService {
   private async startCheckout(
     payment: Payment,
     user: User,
-    name: string,
-    description: string
+    _name: string,
+    _description: string
   ) {
+    console.log("paymentsMocked", paymentsMocked);
+    console.log("payment", payment);
+
     if (paymentsMocked) {
       return {
         activated: false,
@@ -226,23 +258,98 @@ export class PaymentService {
         checkoutUrl: `${env.FRONTEND_URL}/checkout/mock?paymentId=${payment.id}`,
       };
     }
+
+    const priceId = this.getPaddlePriceId(payment.purpose, payment.packageId);
+
+    console.log("priceId", priceId);
     const session = await createCheckoutSession({
       paymentId: payment.id,
       userId: user.id,
-      email: user.email,
-      name,
-      description,
-      amountCents: payment.amountCents,
-      currency: payment.currency,
-      successUrl: `${env.FRONTEND_URL}/checkout/success?paymentId=${payment.id}`,
-      cancelUrl: `${env.FRONTEND_URL}/checkout/cancelled?paymentId=${payment.id}`,
+      priceId,
     });
-    await payment.update({ providerSessionId: session.id });
+
+    await payment.update({
+      provider: "paddle",
+      providerSessionId: session.id,
+    });
+
     return {
       activated: false,
       paymentId: payment.id,
       checkoutUrl: session.url,
     };
+  }
+  private getPaddlePriceId(
+    purpose: "creator_registration" | "search_credits",
+    packageId?: string | null
+  ): string {
+    const priceIds: Record<string, string | undefined> = {
+      creator_registration: "pri_01m8ckt6nd0f5kkey9xhkjw31n",
+
+      starter: env.PADDLE_SEARCH_STARTER_PRICE_ID,
+      growth: env.PADDLE_SEARCH_GROWTH_PRICE_ID,
+      agency: env.PADDLE_SEARCH_AGENCY_PRICE_ID,
+    };
+
+    const key =
+      purpose === "creator_registration" ? "creator_registration" : packageId;
+
+    const priceId = key ? priceIds[key] : undefined;
+
+    if (!priceId) {
+      throw new ApiError(
+        503,
+        `Paddle price is not configured for ${key}`,
+        "PAYMENTS_NOT_CONFIGURED"
+      );
+    }
+
+    return priceId;
+  }
+
+  private async validatePaddleTransaction(data: PaddleTransactionData) {
+    const paymentId = data.customData?.paymentId;
+    const userId = data.customData?.userId;
+
+    if (!paymentId || !userId) {
+      throw ApiError.badRequest(
+        "Missing payment metadata in Paddle transaction"
+      );
+    }
+
+    const payment = await Payment.findByPk(paymentId);
+
+    if (!payment) {
+      throw ApiError.notFound("Payment not found");
+    }
+
+    if (payment.userId !== userId) {
+      throw ApiError.badRequest("Payment user mismatch");
+    }
+
+    if (payment.provider !== "paddle") {
+      throw ApiError.badRequest("Invalid payment provider");
+    }
+
+    if (payment.providerSessionId !== data.id) {
+      throw ApiError.badRequest("Paddle transaction ID mismatch");
+    }
+
+    if (data.status !== "completed") {
+      throw ApiError.badRequest("Paddle transaction is not completed");
+    }
+
+    if (data.currencyCode.toLowerCase() !== payment.currency.toLowerCase()) {
+      throw ApiError.badRequest("Payment currency mismatch");
+    }
+
+    const subtotal = data.details?.totals?.subtotal;
+
+    if (subtotal == null || BigInt(subtotal) !== BigInt(payment.amountCents)) {
+      throw ApiError.badRequest("Payment amount mismatch");
+    }
+
+    return payment;
   }
 }
 
